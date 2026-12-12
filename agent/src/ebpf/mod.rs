@@ -613,7 +613,13 @@ fn build_backend(
         }
     }
 
-    tracing::info!("Containment userspace polling backend active");
+    if config.ebpf {
+        tracing::info!("Containment userspace polling backend active");
+    } else {
+        tracing::info!(
+            "Containment eBPF backend disabled (ebpf = false); userspace polling backend active"
+        );
+    }
     Box::new(UserspacePollingBackend {
         poll_interval_ms: config.poll_interval_ms.max(100),
         roots: roots
@@ -649,6 +655,9 @@ fn attach_default_tracepoints(ebpf: &mut Ebpf) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn resolve_ebpf_object_path(config: &ContainmentConfig) -> Option<PathBuf> {
+    if !config.ebpf {
+        return None;
+    }
     if let Some(path) = config.ebpf_object_path.as_deref() {
         return Some(PathBuf::from(path));
     }

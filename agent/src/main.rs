@@ -40,8 +40,8 @@ use uuid::Uuid;
 
 use crate::client::{build_http_client, ApiClient};
 use crate::config::{
-    default_runtime_campaign_config, default_runtime_containment_config, AgentConfig,
-    ContainmentConfig, OfflineAgentState, TrustPolicyVisibility,
+    containment_ebpf_enabled, default_runtime_campaign_config, default_runtime_containment_config,
+    AgentConfig, ContainmentConfig, OfflineAgentState, TrustPolicyVisibility,
 };
 use crate::containment::{ContainmentDecision, ContainmentRuntime, CONTAINMENT_TICK_INTERVAL_SECS};
 use crate::ebpf::events::{BehaviorEvent, BehaviorLevel};
@@ -235,7 +235,8 @@ async fn main() -> Result<()> {
 }
 
 async fn update_command(version: Option<&str>, configure_containment: bool) -> Result<()> {
-    updater::update(version).await?;
+    let ebpf_enabled = containment_ebpf_enabled(AgentConfig::load().ok().as_ref());
+    updater::update(version, ebpf_enabled).await?;
 
     if configure_containment {
         configure_containment_after_update().await?;
@@ -1340,6 +1341,15 @@ async fn shutdown_signal() -> &'static str {
     }
 }
 
+/// The containment config `init` starts from: the defaults, except that an
+/// existing `ebpf = false` is kept so re-running init does not turn eBPF back on.
+fn init_containment_base(existing: Option<&AgentConfig>) -> ContainmentConfig {
+    ContainmentConfig {
+        ebpf: containment_ebpf_enabled(existing),
+        ..default_runtime_containment_config()
+    }
+}
+
 /// Set up local configuration and attempt server registration immediately.
 async fn init() -> Result<()> {
     println!("\n=== BannKenn Agent — Local Setup ===\n");
@@ -1408,7 +1418,7 @@ async fn init() -> Result<()> {
     }
     println!("Auto-selected log file: {}", log_path);
 
-    let mut containment = default_runtime_containment_config();
+    let mut containment = init_containment_base(AgentConfig::load().ok().as_ref());
     if cfg!(target_os = "linux") && interactive_terminal {
         let _ = prompt_init_containment_setup(&mut reader, &mut containment)?;
     }
@@ -1461,7 +1471,8 @@ async fn init() -> Result<()> {
         );
     }
 
-    match updater::ensure_linux_ebpf_asset_for_current_release().await {
+    let ebpf_enabled = containment_ebpf_enabled(Some(&config));
+    match updater::ensure_linux_ebpf_asset_for_current_release(ebpf_enabled).await {
         Ok(LinuxEbpfAssetStatus::Installed(path)) => {
             println!("Installed containment BPF object at {}.", path.display());
         }
@@ -1470,6 +1481,9 @@ async fn init() -> Result<()> {
                 "Containment BPF object already present at {}.",
                 path.display()
             );
+        }
+        Ok(LinuxEbpfAssetStatus::DisabledByConfig) => {
+            println!("Skipped the containment BPF object ([containment] ebpf = false).");
         }
         Ok(LinuxEbpfAssetStatus::NotSupported) => {}
         Err(err) => {

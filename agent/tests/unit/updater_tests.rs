@@ -94,3 +94,24 @@ fn repaired_ebpf_asset_requires_service_restart() {
         &LinuxEbpfAssetStatus::NotSupported
     ));
 }
+
+#[test]
+fn skipped_ebpf_asset_does_not_restart_the_service() {
+    assert!(!should_restart_service_after_ebpf_repair(
+        &LinuxEbpfAssetStatus::DisabledByConfig
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ebpf_asset_is_neither_installed_nor_repaired_when_disabled() {
+    // Returns before resolving the install path or touching the network.
+    let client = Client::new();
+    for force_install in [false, true] {
+        let status =
+            ensure_linux_ebpf_asset_for_version_with_client(&client, "1.7.1", force_install, false)
+                .await
+                .unwrap();
+        assert_eq!(status, LinuxEbpfAssetStatus::DisabledByConfig);
+    }
+}

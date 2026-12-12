@@ -30,28 +30,34 @@ struct ReleaseAssets {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LinuxEbpfAssetStatus {
     NotSupported,
+    /// `[containment] ebpf = false`: the object is neither installed nor repaired.
+    DisabledByConfig,
     AlreadyPresent(PathBuf),
     Installed(PathBuf),
 }
 
-pub async fn update(version: Option<&str>) -> Result<()> {
+/// `ebpf_enabled` is the agent config's `[containment] ebpf`; when false the
+/// containment BPF object is left alone.
+pub async fn update(version: Option<&str>, ebpf_enabled: bool) -> Result<()> {
     let current_version = env!("CARGO_PKG_VERSION");
     let assets = release_asset_names()?;
     let target_version = resolve_target_version(version, assets.binary).await?;
     let client = Client::new();
     if same_release_version(current_version, &target_version) {
-        let bpf_status =
-            ensure_linux_ebpf_asset_for_version_with_client(&client, &target_version, false)
-                .await?;
+        let bpf_status = ensure_linux_ebpf_asset_for_version_with_client(
+            &client,
+            &target_version,
+            false,
+            ebpf_enabled,
+        )
+        .await?;
         let restarted = if should_restart_service_after_ebpf_repair(&bpf_status) {
             restart_service_if_active().await?
         } else {
             false
         };
         println!("bannkenn-agent is already up to date ({})", current_version);
-        if let LinuxEbpfAssetStatus::Installed(path) = &bpf_status {
-            println!("Installed containment BPF object: {}", path.display());
-        }
+        print_ebpf_asset_status(&bpf_status);
         if restarted {
             println!("Restarted systemd service: bannkenn-agent");
         } else if should_restart_service_after_ebpf_repair(&bpf_status) {
@@ -72,8 +78,13 @@ pub async fn update(version: Option<&str>) -> Result<()> {
     let bytes = download_release_asset(&client, &download_url).await?;
 
     install_binary(&target_path, &bytes).await?;
-    let bpf_status =
-        ensure_linux_ebpf_asset_for_version_with_client(&client, &target_version, true).await?;
+    let bpf_status = ensure_linux_ebpf_asset_for_version_with_client(
+        &client,
+        &target_version,
+        true,
+        ebpf_enabled,
+    )
+    .await?;
     let refreshed_service_unit = refresh_service_unit_after_update(&target_path)?;
     let restarted = restart_service_if_active().await?;
 
@@ -83,9 +94,7 @@ pub async fn update(version: Option<&str>) -> Result<()> {
         target_version,
         target_path.display()
     );
-    if let LinuxEbpfAssetStatus::Installed(path) = &bpf_status {
-        println!("Installed containment BPF object: {}", path.display());
-    }
+    print_ebpf_asset_status(&bpf_status);
     if refreshed_service_unit {
         println!("Refreshed systemd unit: {}", SERVICE_UNIT_PATH);
     }
@@ -96,6 +105,18 @@ pub async fn update(version: Option<&str>) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_ebpf_asset_status(status: &LinuxEbpfAssetStatus) {
+    match status {
+        LinuxEbpfAssetStatus::Installed(path) => {
+            println!("Installed containment BPF object: {}", path.display());
+        }
+        LinuxEbpfAssetStatus::DisabledByConfig => {
+            println!("Skipped containment BPF object: [containment] ebpf = false in agent.toml");
+        }
+        LinuxEbpfAssetStatus::NotSupported | LinuxEbpfAssetStatus::AlreadyPresent(_) => {}
+    }
 }
 
 async fn resolve_target_version(version: Option<&str>, asset_name: &str) -> Result<String> {
@@ -112,14 +133,16 @@ fn release_asset_names() -> Result<ReleaseAssets> {
     release_asset_names_for(env::consts::OS, env::consts::ARCH)
 }
 
-pub(crate) async fn ensure_linux_ebpf_asset_for_current_release() -> Result<LinuxEbpfAssetStatus> {
+pub(crate) async fn ensure_linux_ebpf_asset_for_current_release(
+    ebpf_enabled: bool,
+) -> Result<LinuxEbpfAssetStatus> {
     if env::consts::OS != "linux" {
         return Ok(LinuxEbpfAssetStatus::NotSupported);
     }
 
     let version = strip_version_prefix(env!("CARGO_PKG_VERSION")).to_string();
     let client = Client::new();
-    ensure_linux_ebpf_asset_for_version_with_client(&client, &version, false).await
+    ensure_linux_ebpf_asset_for_version_with_client(&client, &version, false, ebpf_enabled).await
 }
 
 fn release_asset_names_for(os: &str, arch: &str) -> Result<ReleaseAssets> {
@@ -268,11 +291,15 @@ async fn ensure_linux_ebpf_asset_for_version_with_client(
     client: &Client,
     version: &str,
     force_install: bool,
+    ebpf_enabled: bool,
 ) -> Result<LinuxEbpfAssetStatus> {
     let assets = release_asset_names()?;
     let Some(asset_name) = assets.bpf else {
         return Ok(LinuxEbpfAssetStatus::NotSupported);
     };
+    if !ebpf_enabled {
+        return Ok(LinuxEbpfAssetStatus::DisabledByConfig);
+    }
 
     let target_path = resolve_linux_ebpf_object_install_path();
     if !force_install && target_path.exists() {

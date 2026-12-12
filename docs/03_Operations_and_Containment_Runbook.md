@@ -55,6 +55,7 @@ On Linux, `bannkenn-agent update` installs both:
 `bannkenn-agent init` also checks for the Linux containment object, installs the matching release asset automatically if it is missing, and on Linux interactively offers to enable containment in dry-run mode with operator-supplied paths.
 If the binary is already up to date but the containment object is missing, `sudo bannkenn-agent update` repairs the missing `.bpf.o` and restarts the service when it had to install the asset.
 If you want to revise the containment paths later, run `sudo bannkenn-agent update --configure-containment`.
+If `agent.toml` sets `ebpf = false` under `[containment]`, `update` and `init` skip the `.bpf.o` (no download, no repair, no restart for it) and print that they skipped it.
 
 If you are doing a manual release install instead of using the updater, install both files together:
 
@@ -94,6 +95,9 @@ On a real host, the success signal is now explicit in the journal:
 
 - success: `Containment Aya backend initialized from ...`
 - fallback: `Failed to initialize Aya backend ...; falling back to userspace polling`
+- turned off: `Containment eBPF backend disabled (ebpf = false); userspace polling backend active`
+
+To run without eBPF, for example on a host where the kernel BPF verifier takes minutes to load the object or where eBPF is unwanted, set `ebpf = false` under `[containment]`. The agent then goes straight to the userspace polling backend and ignores `ebpf_object_path` and the default object paths.
 
 ### cgroup I/O throttling
 

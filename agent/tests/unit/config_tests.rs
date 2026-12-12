@@ -225,3 +225,53 @@ threshold = 5
     assert!(config.jwt_token.is_empty());
     assert!(config.is_local_only());
 }
+
+#[test]
+fn containment_ebpf_defaults_to_true_when_the_key_is_absent() {
+    let config: AgentConfig = toml::from_str(
+        r#"
+[containment]
+enabled = true
+"#,
+    )
+    .expect("ebpf is optional");
+    assert!(config.containment.as_ref().unwrap().ebpf);
+    assert!(ContainmentConfig::default().ebpf);
+    assert!(
+        AgentConfig::default()
+            .apply_runtime_detection_defaults()
+            .containment
+            .unwrap()
+            .ebpf
+    );
+}
+
+#[test]
+fn containment_ebpf_can_be_turned_off() {
+    let config: AgentConfig = toml::from_str(
+        r#"
+[containment]
+enabled = true
+ebpf = false
+ebpf_object_path = "/opt/custom/bannkenn-containment.bpf.o"
+"#,
+    )
+    .expect("ebpf = false parses");
+    assert!(!config.containment.as_ref().unwrap().ebpf);
+    assert!(!containment_ebpf_enabled(Some(&config)));
+}
+
+#[test]
+fn containment_ebpf_enabled_keeps_the_default_without_a_readable_config() {
+    assert!(containment_ebpf_enabled(None));
+
+    let without_section = AgentConfig::default();
+    assert!(without_section.containment.is_none());
+    assert!(containment_ebpf_enabled(Some(&without_section)));
+
+    let with_defaults = AgentConfig {
+        containment: Some(ContainmentConfig::default()),
+        ..AgentConfig::default()
+    };
+    assert!(containment_ebpf_enabled(Some(&with_defaults)));
+}
