@@ -199,3 +199,29 @@ fn offline_agent_state_round_trips() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn empty_or_blank_server_url_selects_local_only_mode() {
+    let mut config = AgentConfig::default();
+    assert!(config.is_local_only());
+
+    config.server_url = "   ".to_string();
+    assert!(config.is_local_only());
+
+    config.server_url = "https://dashboard.example:3022".to_string();
+    assert!(!config.is_local_only());
+}
+
+#[test]
+fn config_without_server_keys_loads_as_local_only() {
+    let config: AgentConfig = toml::from_str(
+        r#"
+log_path = "/var/log/auth.log"
+threshold = 5
+"#,
+    )
+    .expect("server_url and jwt_token are optional");
+    assert!(config.server_url.is_empty());
+    assert!(config.jwt_token.is_empty());
+    assert!(config.is_local_only());
+}

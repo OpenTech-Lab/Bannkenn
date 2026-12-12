@@ -4,12 +4,17 @@ use super::{
     parse_containment_path_list, should_suppress_behavior_event, BehaviorEventDeduper, Cli,
     Commands, ContainmentConfig, HttpProbeResult,
 };
+use super::{enqueue_outbox, server_client, validate_run_config};
+use crate::config::AgentConfig;
 use crate::config::TrustPolicyVisibility;
 use crate::ebpf::events::{BehaviorEvent, BehaviorLevel, FileOperationCounts, ProcessTrustClass};
+use crate::outbox::{Outbox, OutboxPayload};
 use chrono::Utc;
 use clap::Parser;
 use reqwest::StatusCode;
+use std::sync::Arc;
 use std::{thread, time::Duration};
+use tokio::sync::{Mutex, Notify};
 
 #[test]
 fn plain_http_on_https_error_is_detected() {
@@ -178,4 +183,61 @@ fn hidden_trust_policy_suppresses_behavior_event_reporting() {
 
     event.trust_policy_visibility = TrustPolicyVisibility::Visible;
     assert!(!should_suppress_behavior_event(&event));
+}
+
+fn server_config(server_url: &str, jwt_token: &str) -> AgentConfig {
+    AgentConfig {
+        server_url: server_url.to_string(),
+        jwt_token: jwt_token.to_string(),
+        ..AgentConfig::default()
+    }
+}
+
+fn sample_telemetry() -> OutboxPayload {
+    OutboxPayload::Telemetry {
+        ip: "203.0.113.10".to_string(),
+        reason: "Invalid SSH user".to_string(),
+        level: "alert".to_string(),
+        log_path: Some("/var/log/auth.log".to_string()),
+        timestamp: None,
+    }
+}
+
+#[test]
+fn local_only_config_runs_without_registration_or_server_clients() {
+    let config = server_config("", "");
+    assert!(validate_run_config(&config).is_ok());
+    assert!(server_client(&config).unwrap().is_none());
+
+    let blank = server_config("  ", "");
+    assert!(validate_run_config(&blank).is_ok());
+    assert!(server_client(&blank).unwrap().is_none());
+}
+
+#[test]
+fn server_config_still_requires_a_registration_token() {
+    let unregistered = server_config("https://dashboard.example:3022", "");
+    assert!(validate_run_config(&unregistered).is_err());
+
+    let registered = server_config("https://dashboard.example:3022", "token");
+    assert!(validate_run_config(&registered).is_ok());
+    assert!(server_client(&registered).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn enqueue_outbox_is_a_no_op_without_an_outbox() {
+    let notify = Arc::new(Notify::new());
+    // Local-only mode: no outbox exists, so nothing is queued and nothing is notified.
+    enqueue_outbox(&None, sample_telemetry(), &notify).await;
+    let notified = tokio::time::timeout(Duration::from_millis(20), notify.notified()).await;
+    assert!(notified.is_err());
+
+    // With a dashboard the same call persists the report.
+    let dir = std::env::temp_dir().join(format!("bannkenn-outbox-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("outbox.toml");
+    let outbox = Some(Arc::new(Mutex::new(Outbox::load(path.clone()))));
+    enqueue_outbox(&outbox, sample_telemetry(), &notify).await;
+    assert!(path.exists());
+    assert_eq!(outbox.as_ref().unwrap().lock().await.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
 }
