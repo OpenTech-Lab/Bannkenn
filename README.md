@@ -117,7 +117,7 @@ sudo bannkenn-agent update
 
 On Linux, this now refreshes both the released agent binary and the matching containment BPF object. If the binary is already current but the containment object is missing, `sudo bannkenn-agent update` will repair the missing `.bpf.o` and restart the service when needed.
 
-To run containment without eBPF, set `ebpf = false` under `[containment]` in `agent.toml`. Use it on hosts where the kernel BPF verifier is slow to load the object, or where eBPF is unwanted. The agent then uses the userspace polling backend (lighter file checks) and does not load any `.bpf.o`, even if `ebpf_object_path` is set, and `update`/`init` skip downloading it.
+To run containment without eBPF (v1.7.1+), set `ebpf = false` under `[containment]` in `agent.toml`. Use it on hosts where the kernel BPF verifier is slow to load the object, or where eBPF is unwanted. The agent then uses the userspace polling backend (lighter file checks) and does not load any `.bpf.o`, even if `ebpf_object_path` is set, and `update`/`init` skip downloading it. To upgrade from v1.7.0, follow the order in [the runbook](docs/03_Operations_and_Containment_Runbook.md#ebpf-attachment): v1.7.0 drops the key when it saves `agent.toml`.
 
 If you want to configure or revise containment paths during an upgrade, run:
 

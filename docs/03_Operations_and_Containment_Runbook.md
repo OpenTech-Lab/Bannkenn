@@ -97,7 +97,13 @@ On a real host, the success signal is now explicit in the journal:
 - fallback: `Failed to initialize Aya backend ...; falling back to userspace polling`
 - turned off: `Containment eBPF backend disabled (ebpf = false); userspace polling backend active`
 
-To run without eBPF, for example on a host where the kernel BPF verifier takes minutes to load the object or where eBPF is unwanted, set `ebpf = false` under `[containment]`. The agent then goes straight to the userspace polling backend and ignores `ebpf_object_path` and the default object paths.
+To run without eBPF, for example on a host where the kernel BPF verifier takes minutes to load the object or where eBPF is unwanted, set `ebpf = false` under `[containment]` (v1.7.1+). The agent then goes straight to the userspace polling backend and ignores `ebpf_object_path` and the default object paths.
+
+v1.7.0 does not know the `ebpf` key and removes it whenever it saves `agent.toml` (`connect`, certificate pinning, or `update --configure-containment` with a change). The 1.7.0 updater also installs the `.bpf.o` again. To upgrade a host that must not load the object from v1.7.0:
+
+1. Keep pointing `ebpf_object_path` under `[containment]` at a file that does not exist. v1.7.0 knows this key and keeps it when it saves, and the agent then falls back to userspace polling (with a warning at each start).
+2. Run a plain `sudo bannkenn-agent update`, without `--configure-containment`.
+3. On v1.7.1, add `ebpf = false` under `[containment]`, remove the `ebpf_object_path` line, and restart the service (`sudo systemctl restart bannkenn-agent`). You can then delete the reinstalled `.bpf.o`; later updates do not install it again.
 
 ### cgroup I/O throttling
 

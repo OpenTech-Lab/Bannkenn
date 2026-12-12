@@ -115,6 +115,12 @@ step "Creating changelog: ${TAG}.md"
 
 DATE="$(date +%Y-%m-%d)"
 
+# Keep notes committed in ${TAG}.md before the release (e.g. upgrade steps)
+RELEASE_NOTES=""
+if [[ -f "$CHANGELOG_FILE" ]]; then
+    RELEASE_NOTES="$(cat "$CHANGELOG_FILE")"
+fi
+
 # Gather commits since last tag (or all if no previous tag)
 PREV_TAG="$(git tag --sort=-version:refname | head -1 2>/dev/null || true)"
 if [[ -n "$PREV_TAG" ]]; then
@@ -138,6 +144,10 @@ if [[ -n "$COMMIT_LOG" ]]; then
     done <<< "$COMMIT_LOG"
 else
     echo "- (no commits since last release)" >> "$CHANGELOG_FILE"
+fi
+
+if [[ -n "$RELEASE_NOTES" ]]; then
+    printf '\n%s\n' "$RELEASE_NOTES" >> "$CHANGELOG_FILE"
 fi
 
 cat >> "$CHANGELOG_FILE" <<EOF
