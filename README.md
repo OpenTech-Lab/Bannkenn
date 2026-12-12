@@ -97,6 +97,8 @@ When `bannkenn-agent init` asks for the server URL, use the API URL:
   - CA cert path: `/etc/bannkenn/tls/bannkenn.crt`
   - The TLS certificate automatically includes `localhost` and `127.0.0.1` as SANs, so `localhost` works without any extra steps.
 
+To run the agent without a dashboard (local-only mode, since v1.7.0), set `server_url = ""` in `~/.config/bannkenn/agent.toml` or leave the key out. The agent then needs no registration and sends nothing to a server; log detection, local firewall blocking and containment work as usual.
+
 Useful checks:
 
 ```bash
@@ -114,6 +116,8 @@ sudo bannkenn-agent update
 ```
 
 On Linux, this now refreshes both the released agent binary and the matching containment BPF object. If the binary is already current but the containment object is missing, `sudo bannkenn-agent update` will repair the missing `.bpf.o` and restart the service when needed.
+
+To run containment without eBPF (v1.7.1+), set `ebpf = false` under `[containment]` in `agent.toml`. Use it on hosts where the kernel BPF verifier is slow to load the object, or where eBPF is unwanted. The agent then uses the userspace polling backend (lighter file checks) and does not load any `.bpf.o`, even if `ebpf_object_path` is set, and `update`/`init` skip downloading it. To upgrade from v1.7.0, follow the order in [the runbook](docs/03_Operations_and_Containment_Runbook.md#ebpf-attachment): v1.7.0 drops the key when it saves `agent.toml`.
 
 If you want to configure or revise containment paths during an upgrade, run:
 
@@ -145,6 +149,7 @@ The main operator tuning knobs live under `[containment]` in `agent.toml`:
 - weighting knobs: `protected_path_bonus`, `user_data_bonus`, `unknown_process_bonus`, `extension_anomaly_score`, `recurrence_score`, `directory_spread_score`
 - profile tuning: `environment_profile = "conservative" | "balanced" | "aggressive"`
 - action confidence: `auto_containment_requires_pid`, `containment_action_window_secs`, `throttle_action_min_events`, `fuse_action_min_events`
+- backend: `ebpf = false` keeps the agent on the userspace polling backend and stops `update`/`init` from installing the `.bpf.o` (default `true`)
 
 Agents also pull a shared server snapshot for two fleet-wide signals:
 

@@ -436,3 +436,20 @@ async fn ringbuf_exec_events_fall_back_to_tracked_process_exe_path() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ebpf_false_skips_the_object_even_when_a_path_is_configured() {
+    let object = std::env::temp_dir().join(format!("bannkenn-{}.bpf.o", uuid::Uuid::new_v4()));
+    fs::write(&object, b"not a real object").unwrap();
+    let mut config = ContainmentConfig {
+        enabled: true,
+        ebpf_object_path: Some(object.display().to_string()),
+        ..ContainmentConfig::default()
+    };
+    assert_eq!(resolve_ebpf_object_path(&config), Some(object.clone()));
+
+    config.ebpf = false;
+    assert_eq!(resolve_ebpf_object_path(&config), None);
+    fs::remove_file(&object).unwrap();
+}

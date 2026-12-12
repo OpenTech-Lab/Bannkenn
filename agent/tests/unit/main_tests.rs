@@ -4,7 +4,7 @@ use super::{
     parse_containment_path_list, should_suppress_behavior_event, BehaviorEventDeduper, Cli,
     Commands, ContainmentConfig, HttpProbeResult,
 };
-use super::{enqueue_outbox, server_client, validate_run_config};
+use super::{enqueue_outbox, init_containment_base, server_client, validate_run_config};
 use crate::config::AgentConfig;
 use crate::config::TrustPolicyVisibility;
 use crate::ebpf::events::{BehaviorEvent, BehaviorLevel, FileOperationCounts, ProcessTrustClass};
@@ -240,4 +240,38 @@ async fn enqueue_outbox_is_a_no_op_without_an_outbox() {
     assert!(path.exists());
     assert_eq!(outbox.as_ref().unwrap().lock().await.len(), 1);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn init_keeps_an_existing_ebpf_false_and_otherwise_uses_defaults() {
+    assert!(init_containment_base(None).ebpf);
+    assert!(init_containment_base(Some(&AgentConfig::default())).ebpf);
+
+    let mut existing = server_config("", "");
+    existing.containment = Some(ContainmentConfig {
+        enabled: true,
+        ebpf: false,
+        watch_paths: vec!["/srv/data".to_string()],
+        ..ContainmentConfig::default()
+    });
+    let base = init_containment_base(Some(&existing));
+    assert!(!base.ebpf);
+    // Only `ebpf` is carried over; init still starts the rest from defaults.
+    assert_eq!(
+        base,
+        ContainmentConfig {
+            ebpf: false,
+            ..ContainmentConfig::default()
+        }
+    );
+
+    // The interactive containment prompt keeps it too.
+    let mut prompted = base;
+    apply_containment_setup(
+        &mut prompted,
+        vec!["/srv/data".to_string()],
+        vec!["/srv/data".to_string()],
+    );
+    assert!(prompted.enabled);
+    assert!(!prompted.ebpf);
 }

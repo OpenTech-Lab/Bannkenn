@@ -138,6 +138,10 @@ pub struct ContainmentConfig {
     pub protected_pid_allowlist: Vec<String>,
     #[serde(default)]
     pub trust_policies: Vec<TrustPolicyRule>,
+    /// Load the containment eBPF object. `false` keeps the agent on the userspace
+    /// polling backend and stops `update`/`init` from installing the `.bpf.o`.
+    #[serde(default = "default_true")]
+    pub ebpf: bool,
     #[serde(default)]
     pub ebpf_object_path: Option<String>,
     #[serde(default = "default_ebpf_ringbuf_map")]
@@ -228,6 +232,7 @@ impl Default for ContainmentConfig {
             protected_paths: Vec::new(),
             protected_pid_allowlist: default_protected_pid_allowlist(),
             trust_policies: Vec::new(),
+            ebpf: true,
             ebpf_object_path: None,
             ebpf_ringbuf_map: default_ebpf_ringbuf_map(),
             environment_profile: ContainmentEnvironmentProfile::default(),
@@ -633,6 +638,14 @@ pub fn default_runtime_campaign_config() -> CampaignConfig {
 
 pub fn default_runtime_containment_config() -> ContainmentConfig {
     ContainmentConfig::default()
+}
+
+/// The `[containment] ebpf` setting of a loaded config. An unreadable config
+/// (`None`) or one without a containment section keeps the default, `true`.
+pub fn containment_ebpf_enabled(config: Option<&AgentConfig>) -> bool {
+    config
+        .and_then(|config| config.containment.as_ref())
+        .is_none_or(|containment| containment.ebpf)
 }
 
 /// Persistent cursor tracking the last synced decision id
