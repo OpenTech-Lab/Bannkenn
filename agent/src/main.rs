@@ -292,22 +292,46 @@ async fn configure_containment_after_update() -> Result<()> {
     Ok(())
 }
 
+/// Rejects a config that names a dashboard server but has no registration token.
+/// An empty `server_url` is valid: it selects local-only mode.
+fn validate_run_config(config: &AgentConfig) -> Result<()> {
+    if !config.is_local_only() && config.jwt_token.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Configuration incomplete. Run 'bannkenn-agent init' to configure/register, or 'bannkenn-agent connect' to retry registration"
+        ));
+    }
+    Ok(())
+}
+
+/// Builds a dashboard API client, or `None` in local-only mode.
+fn server_client(config: &AgentConfig) -> Result<Option<ApiClient>> {
+    if config.is_local_only() {
+        return Ok(None);
+    }
+    ApiClient::new(
+        config.server_url.clone(),
+        config.jwt_token.clone(),
+        config.ca_cert_path.clone(),
+    )
+    .map(Some)
+}
+
 /// Run the agent
 async fn run() -> Result<()> {
     tracing::info!("Starting BannKenn Agent");
 
     let config = AgentConfig::load()?;
 
-    if config.server_url.is_empty() || config.jwt_token.is_empty() {
-        tracing::error!(
-            "Configuration incomplete. Run 'bannkenn-agent init' to configure/register, or 'bannkenn-agent connect' to retry registration"
-        );
-        return Err(anyhow::anyhow!(
-            "Configuration incomplete. Run 'bannkenn-agent init' to configure/register, or 'bannkenn-agent connect' to retry registration"
-        ));
+    if let Err(e) = validate_run_config(&config) {
+        tracing::error!("{}", e);
+        return Err(e);
     }
 
-    tracing::info!("Configured to connect to: {}", config.server_url);
+    if config.is_local_only() {
+        tracing::info!("Local-only mode: no server_url configured; dashboard sync disabled");
+    } else {
+        tracing::info!("Configured to connect to: {}", config.server_url);
+    }
     let monitored_paths = config.effective_log_paths();
     tracing::info!("Monitoring {} log path(s)", monitored_paths.len());
     for path in &monitored_paths {
@@ -358,39 +382,37 @@ async fn run() -> Result<()> {
         );
     }
 
-    let api_client = ApiClient::new(
-        config.server_url.clone(),
-        config.jwt_token.clone(),
-        config.ca_cert_path.clone(),
-    )?;
+    // Every dashboard client below is `None` in local-only mode, which gates the
+    // heartbeat, initial fetches, sync loop, operator-action poll and outbox.
+    let api_client = server_client(&config)?;
 
     // Start heartbeat immediately — don't wait for blocklist loading.
-    let heartbeat_client = ApiClient::new(
-        config.server_url.clone(),
-        config.jwt_token.clone(),
-        config.ca_cert_path.clone(),
-    )?;
     let butterfly_enabled = config.butterfly_shield.as_ref().map(|c| c.enabled);
     let containment_sensor_name: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
-    let sensor_name_for_heartbeat = Arc::clone(&containment_sensor_name);
-    let heartbeat_handle = tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_secs(30));
-        ticker.tick().await;
-
-        loop {
-            let sensor = sensor_name_for_heartbeat.read().await.clone();
-            match heartbeat_client
-                .send_heartbeat(butterfly_enabled, sensor)
-                .await
-            {
-                Ok(_) => tracing::debug!("Heartbeat sent"),
-                Err(e) => tracing::warn!("Failed to send heartbeat: {}", e),
-            }
-
+    let heartbeat_handle = if let Some(heartbeat_client) = server_client(&config)? {
+        let sensor_name_for_heartbeat = Arc::clone(&containment_sensor_name);
+        let handle = tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(30));
             ticker.tick().await;
-        }
-    });
-    tracing::info!("Heartbeat started (30s interval)");
+
+            loop {
+                let sensor = sensor_name_for_heartbeat.read().await.clone();
+                match heartbeat_client
+                    .send_heartbeat(butterfly_enabled, sensor)
+                    .await
+                {
+                    Ok(_) => tracing::debug!("Heartbeat sent"),
+                    Err(e) => tracing::warn!("Failed to send heartbeat: {}", e),
+                }
+
+                ticker.tick().await;
+            }
+        });
+        tracing::info!("Heartbeat started (30s interval)");
+        Some(handle)
+    } else {
+        None
+    };
 
     let offline_state_path = OfflineAgentState::state_path()?;
     let offline_state = OfflineAgentState::load(&offline_state_path);
@@ -428,65 +450,62 @@ async fn run() -> Result<()> {
 
     // Fetch whitelist + decisions + shared risk from server (fast network calls).
     // Populate known_blocked_ips/whitelisted_ips data but defer nftables loading.
-    let init_client = ApiClient::new(
-        config.server_url.clone(),
-        config.jwt_token.clone(),
-        config.ca_cert_path.clone(),
-    )?;
-    match init_client.fetch_whitelist().await {
-        Ok(entries) => {
-            sync::apply_whitelist_snapshot(
-                entries,
-                &known_blocked_ips,
-                &enforced_blocked_ips,
-                &enforced_whitelisted_ips,
-                &whitelisted_ips,
-                &shared_risk_snapshot,
-                &backend,
-            )
-            .await;
-        }
-        Err(e) => tracing::warn!("Failed to load initial whitelist: {}", e),
-    }
-
-    // Populate known_blocked_ips from server decisions (data only, fast).
-    match init_client.fetch_decisions_since(0).await {
-        Ok(decisions) => {
-            let whitelist_snapshot = whitelisted_ips.read().await.clone();
-            {
-                let mut set = known_blocked_ips.write().await;
-                for d in &decisions {
-                    if pattern_set_covers_pattern(&whitelist_snapshot, &d.ip) {
-                        continue;
-                    }
-                    set.insert(d.ip.clone(), d.source.clone());
-                }
+    if let Some(init_client) = server_client(&config)? {
+        match init_client.fetch_whitelist().await {
+            Ok(entries) => {
+                sync::apply_whitelist_snapshot(
+                    entries,
+                    &known_blocked_ips,
+                    &enforced_blocked_ips,
+                    &enforced_whitelisted_ips,
+                    &whitelisted_ips,
+                    &shared_risk_snapshot,
+                    &backend,
+                )
+                .await;
             }
-            tracing::info!(
-                "Loaded {} known blocked pattern(s) from server",
-                decisions.len()
-            );
-            sync::persist_offline_state(
-                &known_blocked_ips,
-                &whitelisted_ips,
-                &shared_risk_snapshot,
-            )
-            .await;
+            Err(e) => tracing::warn!("Failed to load initial whitelist: {}", e),
         }
-        Err(e) => tracing::warn!("Failed to load initial block list: {}", e),
-    }
 
-    match init_client.fetch_shared_risk_profile().await {
-        Ok(profile) => {
-            *shared_risk_snapshot.write().await = profile;
-            sync::persist_offline_state(
-                &known_blocked_ips,
-                &whitelisted_ips,
-                &shared_risk_snapshot,
-            )
-            .await;
+        // Populate known_blocked_ips from server decisions (data only, fast).
+        match init_client.fetch_decisions_since(0).await {
+            Ok(decisions) => {
+                let whitelist_snapshot = whitelisted_ips.read().await.clone();
+                {
+                    let mut set = known_blocked_ips.write().await;
+                    for d in &decisions {
+                        if pattern_set_covers_pattern(&whitelist_snapshot, &d.ip) {
+                            continue;
+                        }
+                        set.insert(d.ip.clone(), d.source.clone());
+                    }
+                }
+                tracing::info!(
+                    "Loaded {} known blocked pattern(s) from server",
+                    decisions.len()
+                );
+                sync::persist_offline_state(
+                    &known_blocked_ips,
+                    &whitelisted_ips,
+                    &shared_risk_snapshot,
+                )
+                .await;
+            }
+            Err(e) => tracing::warn!("Failed to load initial block list: {}", e),
         }
-        Err(e) => tracing::warn!("Failed to load initial shared-risk profile: {}", e),
+
+        match init_client.fetch_shared_risk_profile().await {
+            Ok(profile) => {
+                *shared_risk_snapshot.write().await = profile;
+                sync::persist_offline_state(
+                    &known_blocked_ips,
+                    &whitelisted_ips,
+                    &shared_risk_snapshot,
+                )
+                .await;
+            }
+            Err(e) => tracing::warn!("Failed to load initial shared-risk profile: {}", e),
+        }
     }
 
     // Reconcile nftables in background — don't block main loop startup.
@@ -535,7 +554,12 @@ async fn run() -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<SecurityEvent>(1000);
     let (behavior_tx, mut behavior_rx) = mpsc::channel::<BehaviorEvent>(256);
     let (block_outcome_tx, block_outcome_rx) = mpsc::channel::<BlockOutcome>(1000);
-    let outbox = Arc::new(Mutex::new(Outbox::load_default()?));
+    // Reports are only queued for a dashboard; local-only mode never touches outbox.toml.
+    let outbox = if api_client.is_some() {
+        Some(Arc::new(Mutex::new(Outbox::load_default()?)))
+    } else {
+        None
+    };
     let outbox_notify = Arc::new(Notify::new());
 
     let config_arc = Arc::new(config);
@@ -546,11 +570,7 @@ async fn run() -> Result<()> {
     if let Some(ticker) = containment_tick.as_mut() {
         ticker.tick().await;
     }
-    let operator_action_client = ApiClient::new(
-        config_arc.server_url.clone(),
-        config_arc.jwt_token.clone(),
-        config_arc.ca_cert_path.clone(),
-    )?;
+    let operator_action_client = server_client(&config_arc)?;
     let mut operator_action_tick =
         interval(Duration::from_secs(OPERATOR_ACTION_POLL_INTERVAL_SECS));
     operator_action_tick.tick().await;
@@ -591,49 +611,49 @@ async fn run() -> Result<()> {
             None
         };
 
-    let sync_client = ApiClient::new(
-        config_arc.server_url.clone(),
-        config_arc.jwt_token.clone(),
-        config_arc.ca_cert_path.clone(),
-    )?;
-    let sync_handle = tokio::spawn(sync::sync_loop(
-        sync_client,
-        Arc::clone(&known_blocked_ips),
-        Arc::clone(&enforced_blocked_ips),
-        Arc::clone(&enforced_whitelisted_ips),
-        Arc::clone(&whitelisted_ips),
-        Arc::clone(&shared_risk_snapshot),
-        block_outcome_tx.clone(),
-    ));
-
-    {
-        let outbox = outbox.lock().await;
-        if !outbox.is_empty() {
-            let pending = outbox.len();
-            tracing::info!("Loaded {} pending outbound report(s) from disk", pending);
-        }
-    }
-
-    let flush_client = api_client.clone();
-    let flush_outbox = Arc::clone(&outbox);
-    let flush_notify = Arc::clone(&outbox_notify);
-    let flush_handle = tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_secs(30));
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {}
-                _ = flush_notify.notified() => {}
-            }
-
-            match flush_pending(&flush_client, &flush_outbox, 200).await {
-                Ok(sent) if sent > 0 => {
-                    tracing::info!("Flushed {} queued outbound report(s)", sent)
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("Outbox flush failed: {}", e),
-            }
-        }
+    let sync_handle = server_client(&config_arc)?.map(|sync_client| {
+        tokio::spawn(sync::sync_loop(
+            sync_client,
+            Arc::clone(&known_blocked_ips),
+            Arc::clone(&enforced_blocked_ips),
+            Arc::clone(&enforced_whitelisted_ips),
+            Arc::clone(&whitelisted_ips),
+            Arc::clone(&shared_risk_snapshot),
+            block_outcome_tx.clone(),
+        ))
     });
+
+    let flush_handle = if let (Some(flush_client), Some(flush_outbox)) = (api_client, &outbox) {
+        {
+            let outbox = flush_outbox.lock().await;
+            if !outbox.is_empty() {
+                let pending = outbox.len();
+                tracing::info!("Loaded {} pending outbound report(s) from disk", pending);
+            }
+        }
+
+        let flush_outbox = Arc::clone(flush_outbox);
+        let flush_notify = Arc::clone(&outbox_notify);
+        Some(tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = flush_notify.notified() => {}
+                }
+
+                match flush_pending(&flush_client, &flush_outbox, 200).await {
+                    Ok(sent) if sent > 0 => {
+                        tracing::info!("Flushed {} queued outbound report(s)", sent)
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("Outbox flush failed: {}", e),
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     let mut shutdown_reason = None;
     let mut behavior_channel_open = behavior_handle.is_some();
@@ -734,14 +754,16 @@ async fn run() -> Result<()> {
                 }
                 None
             }
-            _ = operator_action_tick.tick() => {
-                if let Err(error) = poll_operator_containment_actions(
-                    &operator_action_client,
-                    containment_runtime.as_ref(),
-                    &outbox,
-                    &outbox_notify,
-                ).await {
-                    tracing::warn!("Operator containment action poll failed: {}", error);
+            _ = operator_action_tick.tick(), if operator_action_client.is_some() => {
+                if let Some(client) = operator_action_client.as_ref() {
+                    if let Err(error) = poll_operator_containment_actions(
+                        client,
+                        containment_runtime.as_ref(),
+                        &outbox,
+                        &outbox_notify,
+                    ).await {
+                        tracing::warn!("Operator containment action poll failed: {}", error);
+                    }
                 }
                 None
             }
@@ -974,17 +996,18 @@ async fn run() -> Result<()> {
     if let Some(handle) = &behavior_handle {
         handle.abort();
     }
-    sync_handle.abort();
-    flush_handle.abort();
-    heartbeat_handle.abort();
+    let server_handles = [sync_handle, flush_handle, heartbeat_handle];
+    for handle in server_handles.iter().flatten() {
+        handle.abort();
+    }
 
     let _ = watcher_handle.await;
     if let Some(handle) = behavior_handle {
         let _ = handle.await;
     }
-    let _ = sync_handle.await;
-    let _ = flush_handle.await;
-    let _ = heartbeat_handle.await;
+    for handle in server_handles.into_iter().flatten() {
+        let _ = handle.await;
+    }
 
     if let Some(reason) = shutdown_reason {
         tracing::info!(
@@ -999,7 +1022,16 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-async fn enqueue_outbox(outbox: &Arc<Mutex<Outbox>>, payload: OutboxPayload, notify: &Arc<Notify>) {
+/// Queues a report for the dashboard. `outbox` is `None` in local-only mode, where
+/// reports are dropped (the event itself is already logged and enforced locally).
+async fn enqueue_outbox(
+    outbox: &Option<Arc<Mutex<Outbox>>>,
+    payload: OutboxPayload,
+    notify: &Arc<Notify>,
+) {
+    let Some(outbox) = outbox else {
+        return;
+    };
     let enqueue_result = {
         let mut outbox = outbox.lock().await;
         outbox.enqueue(payload)
@@ -1014,7 +1046,7 @@ async fn enqueue_outbox(outbox: &Arc<Mutex<Outbox>>, payload: OutboxPayload, not
 async fn poll_operator_containment_actions(
     client: &ApiClient,
     containment_runtime: Option<&ContainmentRuntime>,
-    outbox: &Arc<Mutex<Outbox>>,
+    outbox: &Option<Arc<Mutex<Outbox>>>,
     notify: &Arc<Notify>,
 ) -> Result<()> {
     let actions = client.fetch_pending_containment_actions(20).await?;

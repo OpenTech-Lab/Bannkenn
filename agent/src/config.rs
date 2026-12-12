@@ -270,7 +270,10 @@ impl Default for ContainmentConfig {
 /// Agent configuration loaded from TOML file or defaults
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
+    /// Dashboard server URL. Empty means local-only mode (see `is_local_only`).
+    #[serde(default)]
     pub server_url: String,
+    #[serde(default)]
     pub jwt_token: String,
     /// Optional PEM certificate/CA bundle used to trust self-signed HTTPS servers.
     #[serde(default)]
@@ -598,6 +601,12 @@ impl AgentConfig {
 
     fn config_path() -> Result<PathBuf> {
         Ok(state_dir()?.join("agent.toml"))
+    }
+
+    /// True when no dashboard server is configured: the agent then detects and
+    /// blocks locally only, with no registration, sync, heartbeat or report outbox.
+    pub fn is_local_only(&self) -> bool {
+        self.server_url.trim().is_empty()
     }
 
     /// Backward-compatible view of monitored log paths.
