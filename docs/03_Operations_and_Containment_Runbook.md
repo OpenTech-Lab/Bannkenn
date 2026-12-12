@@ -105,6 +105,8 @@ v1.7.0 does not know the `ebpf` key and removes it whenever it saves `agent.toml
 2. Run a plain `sudo bannkenn-agent update`, without `--configure-containment`.
 3. On v1.7.1, add `ebpf = false` under `[containment]`, remove the `ebpf_object_path` line, and restart the service (`sudo systemctl restart bannkenn-agent`). You can then delete the reinstalled `.bpf.o`; later updates do not install it again.
 
+To turn eBPF back on later, set `ebpf = true` (or remove the key), delete any `.bpf.o` left from an earlier release (`/usr/lib/bannkenn/ebpf/bannkenn-containment.bpf.o` or the `/usr/local/lib` variant), and run `sudo bannkenn-agent update`: it installs the object matching the running version and restarts the service.
+
 ### cgroup I/O throttling
 
 The cgroup enforcer writes under `/sys/fs/cgroup`, so the host must provide:
